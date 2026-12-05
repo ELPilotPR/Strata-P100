@@ -2,6 +2,8 @@
 
 This branch connects the Strata v0.2.28 API server and tokenizer to a separately built Scream-P100 backend for Qwen4-35B-A3B. It does not replace the official Strata engine or desktop installation. The Windows port and measurements are a proof of concept, not a request to change Strata's defaults.
 
+**Windows fork contact:** [@ELPilotAI](https://x.com/ELPilotAI).
+
 **Credit:** [Megla123 and the Scream-P100 contributors](https://github.com/Megla123/Scream-P100) developed the P100 engine optimizations. Keoian's DFlash 2 integration was published in [Scream-P100 #28](https://github.com/Megla123/Scream-P100/pull/28), commit `d7411d7fff6f81a71e881beb6b840a25a0eaba80`. The original Strata server and GUI are by [Niko1221 and the Strata contributors](https://github.com/Niko1221/Strata); Strata's tensor split descends from [John Fink's sFNX](https://github.com/johnfink8/sfnx). The tested drafter is RadixArk's DFlash 2, using foobarbif's Q8_0 GGUF. See [the original license and notices](licenses/). No binary or model weights are bundled here.
 
 ## Local evidence

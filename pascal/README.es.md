@@ -50,6 +50,7 @@ Desde esta carpeta, ejecuta `python -B pascal\run_dflash_ab.py` con Python 3.12 
 
 ## Créditos y licencias
 
+- **Contacto del fork para Windows:** [@ELPilotAI](https://x.com/ELPilotAI).
 - **Megla123 y los colaboradores de [Scream-P100](https://github.com/Megla123/Scream-P100)**: motor optimizado para Tesla P100. **Keoian** [integró DFlash 2 en Scream](https://github.com/Megla123/Scream-P100/commit/d7411d7fff6f81a71e881beb6b840a25a0eaba80). Este trabajo adapta su motor a Windows y lo conecta con Strata; no se atribuye las optimizaciones originales.
 - **Niko1221 y los colaboradores de [Strata](https://github.com/Niko1221/Strata)**: servidor, interfaz y base del motor. **John Fink y sFNX**: motor del que deriva el reparto tensorial de Strata. El borrador DFlash 2 se atribuye a **RadixArk**; el GGUF de esta prueba, a **foobarbif**.
 
