@@ -791,7 +791,7 @@ def layer_split_value(cfg: dict) -> str:
 def layer_split_of(cfg: dict) -> bool:
     """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
     --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665)."""
-    return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
+    return not cfg.get("_pascal_scream") and len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
 
 
 def own_path_context_warning(cfg: dict, args: list, vram_mib: float | None) -> str | None:

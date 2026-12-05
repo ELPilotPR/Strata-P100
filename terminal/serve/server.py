@@ -4012,6 +4012,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     layer_split_value). `exe` is the engine program that will start: the drafter's flags follow what that program takes
     (strata_control/drafting.py engine_form). `announce=False` builds the arguments without the "[strata] drafting" lines
     and without leaving a note for the next engine start (the retry arguments of mtp_retry_args)."""
+    if cfg.get("_pascal_scream"):
+        if not os.path.basename(str(exe or cfg.get("exe", ""))).lower().startswith("strata-split-2"):
+            raise ValueError("The Qwen4 Pascal profile needs a strata-split-2 executable.")
+        return list(cfg["args"])
     if qwen4_kind.is_strata_build(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):        # a .strata build runs on the standalone strata-q4-lite: its own, short flag list (an unknown flag is exit 2)
         return qwen4_kind.strata_engine_args(cfg, exe, announce=announce)
     if qwen4_kind.is_qwen4(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):    # Qwen4-35B-A3B runs on the Strata engine program: the generic start, then its sidecar / Loop / picture flags (serve/qwen4_kind.py)
@@ -7875,6 +7879,8 @@ def make_handler(svc: Service):
                             self.record[key] = obj[key]
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
+            if path in ("/v1/models", "/v1/chat/completions") and os.environ.get("STRATA_ISOLATED_PROCS_DIR"):
+                self.send_header("X-Strata-Instance-Id", svc.instance_id)
             for k, v in (headers or {}).items():
                 self.send_header(k, str(v))
             if retry_after is not None:
@@ -10159,6 +10165,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             except ValueError as e:
                 raise SystemExit(f"[strata] config {e}")
             print(f"[strata] layer split across GPUs {gpu_list(cfg)} ({split})", flush=True)
+        elif cfg.get("_pascal_scream"):
+            print(f"[strata-p100] Qwen4 tensor split across GPUs {gpu_list(cfg)}", flush=True)
         elif not groups and len(gpu_list(cfg)) > 1:
             print(f"[strata] GPUs {gpu_list(cfg)}: the later card(s) serve as the peer expert tier (--peer-device)",
                   flush=True)

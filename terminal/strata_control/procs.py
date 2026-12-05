@@ -191,7 +191,8 @@ def is_same(pid: int, token: str, cmd: list[str] | tuple[str, ...] | None) -> bo
 
 def procs_dir(create: bool = True) -> Path:
     """The owner-private folder of launch records (beside runtime/, under the per-user state)."""
-    base = paths.state_base() / "procs"
+    isolated = os.environ.get("STRATA_ISOLATED_PROCS_DIR")
+    base = Path(isolated) if isolated else paths.state_base() / "procs"
     if create and not base.exists():
         _private_mkdir(base, parents=True, exist_ok=True)
         if WINDOWS:

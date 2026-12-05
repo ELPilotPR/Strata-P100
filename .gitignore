@@ -127,3 +127,6 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# Local Windows runtime for the Pascal CLI; do not put binaries in source history.
+/runtime/

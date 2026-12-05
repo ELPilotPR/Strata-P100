@@ -1,0 +1,783 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b3615b1..bb1dba2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -45,6 +45,6 @@ add_subdirectory(${SCREAM_ENGINE_DIR} split)
+ foreach(_t strata-split-2 strata-split-3 strata-split-4 split_fnx_run split_moe_tile_test split_cpu_exact_gpu_test)
+   if(TARGET ${_t})
+     target_compile_options(${_t} PRIVATE
+-                           "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/engine/p100_compat.h>")
++                           "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/engine/p100_compat.h\">")
+   endif()
+ endforeach()
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 0c8a681..831ca4c 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -21,7 +21,7 @@ set(_fnx_hip OFF)
+ if(STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA AND NOT WIN32 AND NOT APPLE)
+   set(_fnx_hip ON)
+ endif()
+-if(NOT _fnx_hip AND (NOT STRATA_ENABLE_CUDA OR WIN32 OR APPLE))
++if(NOT _fnx_hip AND (NOT STRATA_ENABLE_CUDA OR APPLE))
+   message(STATUS "STRATA_BUILD_SPLIT: needs a Linux CUDA or HIP build, skipped")
+   return()
+ endif()
+@@ -129,6 +129,10 @@ foreach(_n ${STRATA_SPLIT_CARDS})
+   target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q35=${_fnx_q35} FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
+                              FNX_DIR="${_sp}")
+   target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
++  if(WIN32)
++    target_compile_definitions(${_t} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
++    target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>" "$<$<COMPILE_LANGUAGE:CXX>:/bigobj>")
++  endif()
+   set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+                         CXX_STANDARD 17)
+   find_package(Threads REQUIRED)
+diff --git a/engine/src/cpu_experts.cpp b/engine/src/cpu_experts.cpp
+index e924004..28ee14b 100644
+--- a/engine/src/cpu_experts.cpp
++++ b/engine/src/cpu_experts.cpp
+@@ -14,6 +14,9 @@
+ #include <set>
+ #include <string>
+ #include <thread>
++#if defined(_MSC_VER) && !defined(__clang__)
++#include <intrin.h>
++#endif
+ 
+ #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+ #define FNX_CPUX_X86 1
+@@ -336,7 +339,37 @@ void f16_to_f32(const uint16_t* src, float* dst, size_t n) {
+ 
+ // ---- FNX_CPU_EXACT (cpu_experts.hpp): the oracle, on the integers
+ namespace {
++#if defined(_MSC_VER) && !defined(__clang__)
++// MSVC lacks __int128. The FP16 oracle needs only shifts, add/subtract and comparison.
++struct u128 {
++    uint64_t lo, hi;
++    constexpr u128(uint64_t low = 0, uint64_t high = 0) : lo(low), hi(high) {}
++    explicit operator uint64_t() const { return lo; }
++    explicit operator unsigned() const { return (unsigned) lo; }
++    friend u128 operator+(u128 a, u128 b) {
++        const uint64_t sum = a.lo + b.lo;
++        return {sum, a.hi + b.hi + (sum < a.lo)};
++    }
++    friend u128 operator-(u128 a, u128 b) { return {a.lo - b.lo, a.hi - b.hi - (a.lo < b.lo)}; }
++    friend bool operator==(u128 a, u128 b) { return a.hi == b.hi && a.lo == b.lo; }
++    friend bool operator>(u128 a, u128 b) { return a.hi != b.hi ? a.hi > b.hi : a.lo > b.lo; }
++    friend u128 operator<<(u128 a, unsigned n) {
++        if (n == 0) return a;
++        if (n >= 128) return {};
++        if (n >= 64) return {0, a.lo << (n - 64)};
++        return {a.lo << n, (a.hi << n) | (a.lo >> (64 - n))};
++    }
++    friend u128 operator>>(u128 a, unsigned n) {
++        if (n == 0) return a;
++        if (n >= 128) return {};
++        if (n >= 64) return {a.hi >> (n - 64), 0};
++        return {(a.lo >> n) | (a.hi << (64 - n)), a.hi >> n};
++    }
++    u128& operator++() { *this = *this + 1; return *this; }
++};
++#else
+ typedef unsigned __int128 u128;
++#endif
+ struct H16 {   // cls 0: finite, (-1)^sign * m * 2^e; 1: infinite; 2: NaN
+     int sign, cls;
+     uint32_t m;
+@@ -352,7 +385,13 @@ inline H16 h16_dec(uint16_t h) {
+ }
+ inline int bitlen(u128 x) {
+     const uint64_t hi = (uint64_t) (x >> 64), lo = (uint64_t) x;
++#if defined(_MSC_VER) && !defined(__clang__)
++    unsigned long index = 0;
++    return _BitScanReverse64(&index, hi) ? 65 + static_cast<int>(index) :
++           _BitScanReverse64(&index, lo) ? 1 + static_cast<int>(index) : 0;
++#else
+     return hi ? 128 - __builtin_clzll(hi) : lo ? 64 - __builtin_clzll(lo) : 0;
++#endif
+ }
+ // sign * mag * 2^L (exact) to binary16: to nearest, ties to even, overflow to infinity
+ uint16_t h16_round(int sign, u128 mag, int L) {
+@@ -366,7 +405,7 @@ uint16_t h16_round(int sign, u128 mag, int L) {
+     else {
+         q = mag >> (unsigned) sh;
+         const u128 rem = mag - (q << (unsigned) sh), half = (u128) 1 << (unsigned) (sh - 1);
+-        if (rem > half || (rem == half && (q & 1))) ++q;
++        if (rem > half || (rem == half && ((uint64_t) q & 1))) ++q;
+     }
+     if (em >= -14) {
+         if (q == 2048) q = 1024, ++em;
+diff --git a/engine/src/engine.cu b/engine/src/engine.cu
+index cffba8c..8f11a5e 100644
+--- a/engine/src/engine.cu
++++ b/engine/src/engine.cu
+@@ -8,8 +8,7 @@
+ #include "p100_over.hpp"
+ 
+ #include <cuda_runtime.h>
+-#include <sys/mman.h>
+-#include <unistd.h>
++#include "host_io.hpp"
+ 
+ #include <algorithm>
+ #include <chrono>
+diff --git a/engine/src/engine_common.cu b/engine/src/engine_common.cu
+index aea7b7a..8dae598 100644
+--- a/engine/src/engine_common.cu
++++ b/engine/src/engine_common.cu
+@@ -4,9 +4,12 @@
+ #include "p100_over.hpp"
+ 
+ #include <cuda_runtime.h>
+-#include <cuda_profiler_api.h>
++#include "profiler_compat.hpp"
+ 
++#include "host_io.hpp"
++#ifndef _WIN32
+ #include <sched.h>
++#endif
+ 
+ #include <array>
+ #include <atomic>
+@@ -74,6 +77,11 @@ void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>&
+ }
+ 
+ long host_available_mib() {
++#ifdef _WIN32
++    MEMORYSTATUSEX mem{};
++    mem.dwLength = sizeof mem;
++    return GlobalMemoryStatusEx(&mem) ? static_cast<long>(mem.ullAvailPhys >> 20) : -1;
++#else
+     std::FILE* f = std::fopen("/proc/meminfo", "r");
+     if (!f) return -1;
+     char line[256];
+@@ -82,10 +90,14 @@ long host_available_mib() {
+         if (std::sscanf(line, "MemAvailable: %ld kB", &kb) == 1) break;
+     std::fclose(f);
+     return kb < 0 ? -1 : kb / 1024;
++#endif
+ }
+ 
+ // this thread on the CPU the card hangs from (each P100 of the DL380 has its own)
+ void pin_to_card(int dev) {
++#ifdef _WIN32
++    (void) dev;  // Windows has no sysfs CPU list; let the scheduler choose.
++#else
+     char id[64] = {};
+     if (cudaDeviceGetPCIBusId(id, sizeof id, dev) != cudaSuccess) {
+         cudaGetLastError();
+@@ -115,6 +127,7 @@ void pin_to_card(int dev) {
+         if (*p == ',') ++p;
+     }
+     if (CPU_COUNT(&set) > 0) sched_setaffinity(0, sizeof set, &set);
++#endif
+ }
+ 
+ struct CardPool {
+@@ -542,7 +555,7 @@ size_t Engine::SeqState::total() const {
+ }
+ 
+ Engine::SeqState::~SeqState() {
+-    for (void* p : host) std::free(p);
++    for (void* p : host) free_aligned(p);
+ }
+ 
+ void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {
+@@ -647,7 +660,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
+         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages);
+         size_t n = 0;
+         for (const auto& p : pieces[(size_t) c]) n += p.second;
+-        s->host[c] = std::aligned_alloc(4096, (n + 4095) / 4096 * 4096);
++        s->host[c] = allocate_aligned((n + 4095) / 4096 * 4096, 4096);
+         if (!s->host[c])
+             throw std::runtime_error("save_state: host memory for " + std::to_string(n >> 20) + " MiB (" + std::to_string(host_available_mib()) +
+                                      " MiB available)");
+diff --git a/engine/src/gguf.cpp b/engine/src/gguf.cpp
+index 3e2b684..eab988d 100644
+--- a/engine/src/gguf.cpp
++++ b/engine/src/gguf.cpp
+@@ -1,9 +1,6 @@
+ #include "gguf.hpp"
+ 
+-#include <fcntl.h>
+-#include <sys/mman.h>
+-#include <sys/stat.h>
+-#include <unistd.h>
++#include "host_io.hpp"
+ 
+ #include <algorithm>
+ #include <cerrno>
+@@ -232,10 +229,10 @@ void Gguf::convert_small_tensors() {
+ int Gguf::map_raw(const std::string& path, size_t want) {
+     Map mp;
+     mp.path = path;
+-    mp.fd = open(path.c_str(), O_RDONLY);
++    mp.fd = open_read(path.c_str());
+     if (mp.fd < 0) throw std::runtime_error("FNX_LATENT: cannot open " + path);
+-    struct stat st;
+-    fstat(mp.fd, &st);
++    FileStat st{};
++    if (file_stat(mp.fd, &st) != 0) throw std::runtime_error("gguf: cannot stat " + path);
+     mp.size = (size_t) st.st_size;
+     if (mp.size != want)
+         throw std::runtime_error("FNX_LATENT: " + path + " is " + std::to_string(mp.size) + " bytes, not the " + std::to_string(want));
+@@ -286,17 +283,17 @@ void Gguf::add_latent(const std::string& dir) {
+ Gguf::~Gguf() {
+     for (Map& mp : maps_) {
+         if (mp.base) munmap(mp.base, mp.size);
+-        if (mp.fd >= 0) close(mp.fd);
++        if (mp.fd >= 0) close_file(mp.fd);
+     }
+ }
+ 
+ void Gguf::load_shard(const std::string& path, bool meta) {
+     Map mp;
+     mp.path = path;
+-    mp.fd = open(path.c_str(), O_RDONLY);
++    mp.fd = open_read(path.c_str());
+     if (mp.fd < 0) throw std::runtime_error("gguf: cannot open " + path);
+-    struct stat st;
+-    fstat(mp.fd, &st);
++    FileStat st{};
++    if (file_stat(mp.fd, &st) != 0) throw std::runtime_error("gguf: cannot stat " + path);
+     mp.size = (size_t) st.st_size;
+     mp.base = mmap(nullptr, mp.size, PROT_READ, MAP_SHARED, mp.fd, 0);
+     if (mp.base == MAP_FAILED) throw std::runtime_error("gguf: mmap failed for " + path);
+@@ -379,10 +376,10 @@ void Gguf::load_shard(const std::string& path, bool meta) {
+         // element count, byte count and end offset in checked arithmetic: a wrapped product would pass the end check
+         uint64_t n_el = 1, nbytes = 0, end = 0;
+         for (int d = 0; d < 4; ++d)
+-            if (__builtin_mul_overflow(n_el, (uint64_t) t.ne[d], &n_el))
++            if (mul_overflow(n_el, (uint64_t) t.ne[d], &n_el))
+                 throw std::runtime_error("gguf: tensor " + t.name + "'s element count overflows in " + path);
+-        if (__builtin_mul_overflow(n_el / ti.block, (uint64_t) ti.bytes, &nbytes) ||
+-            __builtin_add_overflow(data0, offs[i], &end) || __builtin_add_overflow(end, nbytes, &end) ||
++        if (mul_overflow(n_el / ti.block, (uint64_t) ti.bytes, &nbytes) ||
++            add_overflow(data0, offs[i], &end) || add_overflow(end, nbytes, &end) ||
+             end > mp.size)
+             throw std::runtime_error("gguf: tensor " + t.name + " runs past the end of " + path);
+         t.nbytes = (size_t) nbytes;
+@@ -443,12 +440,16 @@ Stager::Stager(const Gguf& g, std::vector<Group> groups, int consumers, int ahea
+     if (consumers < 1 || ahead < 1) throw std::runtime_error("stager: needs a consumer and a group ahead");
+     bool no_direct = false;
+     for (int s = 0; s < g.shards(); ++s) {
+-        const int pf = ::open(g.shard_path(s).c_str(), O_RDONLY);
++        const int pf = open_read(g.shard_path(s).c_str());
+         if (pf < 0) throw std::runtime_error("stager: cannot open " + g.shard_path(s) + ": " + std::strerror(errno));
+         plain_fd_.push_back(pf);
+         // a file system without O_DIRECT (tmpfs) is read through the page cache: the same bytes, only slower
++#ifdef _WIN32
++        const int df = -1;
++#else
+         const int df = ::open(g.shard_path(s).c_str(), O_RDONLY | O_DIRECT);
+         if (df < 0 && errno != EINVAL) throw std::runtime_error("stager: cannot open " + g.shard_path(s) + ": " + std::strerror(errno));
++#endif
+         no_direct |= df < 0;
+         direct_fd_.push_back(df);
+     }
+@@ -504,11 +505,11 @@ Stager::~Stager() {
+     }
+     cv_.notify_all();
+     reader_.join();
+-    for (G& gr : groups_) std::free(gr.buf);
+-    for (uint8_t* b : free_) std::free(b);
+-    for (int fd : plain_fd_) ::close(fd);
++    for (G& gr : groups_) free_aligned(gr.buf);
++    for (uint8_t* b : free_) free_aligned(b);
++    for (int fd : plain_fd_) close_file(fd);
+     for (int fd : direct_fd_)
+-        if (fd >= 0) ::close(fd);
++        if (fd >= 0) close_file(fd);
+ }
+ 
+ void Stager::run() {
+@@ -523,8 +524,8 @@ void Stager::run() {
+         }
+         try {
+             if (!buf) {
+-                void* p = nullptr;
+-                if (posix_memalign(&p, PAGE, std::max(buf_bytes_, PAGE)))
++                void* p = allocate_aligned(std::max(buf_bytes_, PAGE), PAGE);
++                if (!p)
+                     throw std::runtime_error("stager: " + std::to_string(buf_bytes_ >> 20) + " MiB for a group's buffer");
+                 buf = (uint8_t*) p;
+             }
+@@ -562,6 +563,10 @@ void Stager::read_group(G& gr) {
+                     const Span& s = *pieces[i].s;
+                     const uint64_t fo = s.off + pieces[i].k, n = std::min(PIECE, s.len - pieces[i].k);
+                     const uint64_t file = g_.shard_size(s.shard), valid = std::min(n, file - fo);   // the span's last page may pass the end
++#ifdef _WIN32
++                    std::memcpy(gr.buf + s.at + pieces[i].k, g_.shard_base(s.shard) + fo, valid);
++                    cache_bytes_ += valid;
++#else
+                     if (mincore((void*) (g_.shard_base(s.shard) + fo), valid, inc.data()) != 0)
+                         throw std::runtime_error(std::string("stager: mincore: ") + std::strerror(errno));
+                     bool cached = gr.spec.cached;
+@@ -574,7 +579,7 @@ void Stager::read_group(G& gr) {
+                     uint64_t got = 0;
+                     while (got < valid) {
+                         // O_DIRECT reads whole pages: the last piece of a file asks past its end and gets what is there
+-                        const ssize_t k = ::pread(fd, dst + got, (size_t) (n - got), (off_t) (fo + got));
++                        const auto k = read_at(fd, dst + got, (size_t) (n - got), (int64_t) (fo + got));
+                         if (k < 0 && errno == EINTR) continue;
+                         if (k <= 0)
+                             throw std::runtime_error("stager: read of " + g_.shard_path(s.shard) + " at " + std::to_string(fo + got) + ": " +
+@@ -582,6 +587,7 @@ void Stager::read_group(G& gr) {
+                         got += (uint64_t) k;
+                     }
+                     (cached ? cache_bytes_ : disk_bytes_) += valid;
++#endif
+                 }
+             } catch (const std::exception& e) {
+                 errs[(size_t) r] = e.what();
+diff --git a/engine/src/host_io.hpp b/engine/src/host_io.hpp
+new file mode 100644
+index 0000000..31953ed
+--- /dev/null
++++ b/engine/src/host_io.hpp
+@@ -0,0 +1,106 @@
++// Windows system-call adaptations for the Scream-P100 host, not GPU math.
++#pragma once
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <io.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <malloc.h>
++#include <cerrno>
++#include <cstddef>
++#include <cstdio>
++#include <cstdint>
++#include <cstdlib>
++#include <limits>
++#include <mutex>
++
++inline constexpr int PROT_READ = 1, PROT_WRITE = 2;
++inline constexpr int MAP_PRIVATE = 1, MAP_SHARED = 2, MAP_ANONYMOUS = 4;
++inline void* const MAP_FAILED = reinterpret_cast<void*>(-1);
++inline constexpr int MADV_DONTNEED = 1, MADV_WILLNEED = 2, MADV_NOHUGEPAGE = 3, MADV_RANDOM = 4;
++inline constexpr int POSIX_FADV_DONTNEED = 4;
++
++namespace fnx {
++inline int open_read(const char* path) { return _open(path, _O_RDONLY | _O_BINARY); }
++inline int close_file(int fd) { return _close(fd); }
++inline int file_no(std::FILE* f) { return _fileno(f); }
++struct FileStat { int64_t st_size; };
++inline int file_stat(int fd, FileStat* stat) {
++    stat->st_size = _filelengthi64(fd);
++    return stat->st_size < 0 ? -1 : 0;
++}
++
++inline void* mmap(void*, size_t bytes, int prot, int flags, int fd, int64_t offset) {
++    if (flags & MAP_ANONYMOUS) {
++        if (auto* p = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) return p;
++        errno = ENOMEM;
++        return MAP_FAILED;
++    }
++    const intptr_t handle = _get_osfhandle(fd);
++    if (handle == -1 || prot != PROT_READ || offset != 0) { errno = EINVAL; return MAP_FAILED; }
++    HANDLE mapping = CreateFileMappingW(reinterpret_cast<HANDLE>(handle), nullptr, PAGE_READONLY, 0, 0, nullptr);
++    if (!mapping) { errno = EIO; return MAP_FAILED; }
++    void* p = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, bytes);
++    CloseHandle(mapping);
++    if (p) return p;
++    errno = EIO;
++    return MAP_FAILED;
++}
++inline int munmap(void* mem, size_t) { return UnmapViewOfFile(mem) || VirtualFree(mem, 0, MEM_RELEASE) ? 0 : -1; }
++inline std::ptrdiff_t read_at(int fd, void* dst, size_t bytes, int64_t offset) {
++    // CRT's file offset is shared. No other user of these descriptors seeks; serialize just this fallback.
++    static std::mutex mu;
++    std::lock_guard<std::mutex> lk(mu);
++    if (_lseeki64(fd, offset, SEEK_SET) < 0) return -1;
++    return _read(fd, dst, static_cast<unsigned>(bytes > 0x40000000 ? 0x40000000 : bytes));
++}
++inline int madvise(void* mem, size_t bytes, int advice) {
++    if (advice == MADV_WILLNEED && bytes != 0) {
++        WIN32_MEMORY_RANGE_ENTRY range{mem, bytes};
++        return PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0) ? 0 : -1;
++    }
++    // File cache eviction and hugepage placement are hints only; never discard live anonymous data.
++    return -1;
++}
++inline int posix_fadvise(int, int64_t, int64_t, int) { return -1; }
++inline void* allocate_aligned(size_t size, size_t alignment) { return _aligned_malloc(size, alignment); }
++inline void free_aligned(void* p) { _aligned_free(p); }
++inline bool add_overflow(uint64_t a, uint64_t b, uint64_t* result) {
++    if (b > (std::numeric_limits<uint64_t>::max)() - a) return true;
++    *result = a + b;
++    return false;
++}
++inline bool mul_overflow(uint64_t a, uint64_t b, uint64_t* result) {
++    if (a && b > (std::numeric_limits<uint64_t>::max)() / a) return true;
++    *result = a * b;
++    return false;
++}
++}
++#else
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <cstdlib>
++#include <cstdint>
++#include <cstddef>
++#include <cstdio>
++namespace fnx {
++inline int open_read(const char* path) { return ::open(path, O_RDONLY); }
++inline int close_file(int fd) { return ::close(fd); }
++inline int file_no(std::FILE* f) { return ::fileno(f); }
++using FileStat = struct ::stat;
++inline int file_stat(int fd, FileStat* st) { return ::fstat(fd, st); }
++inline std::ptrdiff_t read_at(int fd, void* dst, size_t bytes, int64_t offset) { return ::pread(fd, dst, bytes, offset); }
++inline void* allocate_aligned(size_t size, size_t alignment) { void* p = nullptr; return posix_memalign(&p, alignment, size) ? nullptr : p; }
++inline void free_aligned(void* p) { std::free(p); }
++inline bool add_overflow(uint64_t a, uint64_t b, uint64_t* r) { return __builtin_add_overflow(a, b, r); }
++inline bool mul_overflow(uint64_t a, uint64_t b, uint64_t* r) { return __builtin_mul_overflow(a, b, r); }
++}
++#endif
+diff --git a/engine/src/model.cpp b/engine/src/model.cpp
+index 298c890..f078adf 100644
+--- a/engine/src/model.cpp
++++ b/engine/src/model.cpp
+@@ -11,11 +11,7 @@
+ 
+ #include <cuda_runtime.h>
+ 
+-#include <sys/mman.h>
+-#include <sys/stat.h>
+-
+-#include <fcntl.h>
+-#include <unistd.h>
++#include "host_io.hpp"
+ 
+ #include <algorithm>
+ #include <cerrno>
+@@ -31,7 +27,9 @@
+ #include <thread>
+ #include <atomic>
+ #include <malloc.h>
++#ifndef _WIN32
+ #include <sys/syscall.h>
++#endif
+ #include <map>
+ #include <mutex>
+ 
+@@ -94,6 +92,7 @@ size_t g_numa_bound[2], g_numa_pref[2];   // per card: bytes allocated under MPO
+ // Each card's IOMMU group must be identity (boot with iommu=pt); a card whose iommu_group link is absent has no IOMMU
+ // in the way. Only absent: a link that cannot be read or points nowhere (iommu_groups hidden from this process) is
+ // refused, as a translated domain behind it would look the same
++#if !FNX_HOSTRING
+ void require_identity_iommu(int dev, const std::string& dir) {
+     if (access(dir.c_str(), F_OK) != 0)
+         throw std::runtime_error("card " + std::to_string(dev) + ": no " + dir + " to read its IOMMU group from");
+@@ -129,6 +128,7 @@ void check_bar1(int dev, const std::string& bdf, const std::string& dir, const c
+     if (bad) throw std::runtime_error("card " + std::to_string(dev) + ": cannot read " + path);
+     require_bar1_covers(dev, bdf, prop.name, bar1_bytes(text, path), prop.totalGlobalMem, NCARD);
+ }
++#endif
+ // the Makefile passes the arch the kernels were compiled for (ARCH): a default here would let a card of another one
+ // run them through the driver's PTX compiler unchecked
+ #ifndef FNX_ARCH
+@@ -250,7 +250,7 @@ void lock_in_ram(const Gguf& g, const Tensor& t) {
+     if (m == MAP_FAILED) throw std::runtime_error("fnx: RAM for " + t.name + ": " + std::strerror(errno));
+     madvise(m, t.nbytes, MADV_NOHUGEPAGE);   // loaded last, into RAM the pinned experts have fragmented: huge pages took 309 s of compaction instead of 55 s
+     // the file's pages go as soon as they are copied: the copy and its page cache together filled RAM, and reclaim then sent the new copy to swap until swap was full
+-    const int fd = ::open(g.shard_path(t.shard).c_str(), O_RDONLY);
++    const int fd = open_read(g.shard_path(t.shard).c_str());
+     const bool at_offset = g.shard_base(t.shard) + t.offset == t.data;
+     std::atomic<size_t> next{0};
+     std::vector<std::thread> th;
+@@ -263,11 +263,11 @@ void lock_in_ram(const Gguf& g, const Tensor& t) {
+                 const uintptr_t a0 = ((uintptr_t) t.data + lo + PG - 1) / PG * PG, e0 = ((uintptr_t) t.data + lo + n) / PG * PG;
+                 if (e0 <= a0) continue;
+                 madvise((void*) a0, e0 - a0, MADV_DONTNEED);
+-                if (fd >= 0 && at_offset) posix_fadvise(fd, (off_t) (t.offset + (a0 - (uintptr_t) t.data)), (off_t) (e0 - a0), POSIX_FADV_DONTNEED);
++                if (fd >= 0 && at_offset) posix_fadvise(fd, (int64_t) (t.offset + (a0 - (uintptr_t) t.data)), (int64_t) (e0 - a0), POSIX_FADV_DONTNEED);
+             }
+         });
+     for (auto& x : th) x.join();
+-    if (fd >= 0) ::close(fd);
++    if (fd >= 0) close_file(fd);
+     const_cast<Tensor&>(t).data = (const uint8_t*) m;
+     std::fprintf(stderr, "fnx: %s (%zu MiB) copied into RAM\n", t.name.c_str(), (size_t) (t.nbytes >> 20));
+ }
+@@ -346,6 +346,7 @@ struct Up {
+         // FNX_NUMA_EXPERTS=1 (numa_patch.py): on the card's own socket (MPOL_BIND while the node has room, else MPOL_PREFERRED).
+         // FNX_CPU_EXPERTS=1 (p100_cpu.cuh) turns it on unless FNX_NUMA_EXPERTS=0 is set: that socket's pool computes from these copies,
+         // and reads them twice as fast from its own node (2 x Xeon E5-2696 v3: 374 us a list against 691)
++#ifndef _WIN32
+         static const bool numa = env_int("FNX_NUMA_EXPERTS", env_int("FNX_CPU_EXPERTS", 0) != 0 ? 1 : 0) != 0;
+         const int node = numa && !store ? card_numa_node(c.dev) : -1;
+         if (node >= 0 && node < 64) {
+@@ -355,8 +356,11 @@ struct Up {
+                 throw std::runtime_error(std::string("FNX_NUMA_EXPERTS: set_mempolicy: ") + std::strerror(errno));
+             (bind ? g_numa_bound : g_numa_pref)[c.dev & 1] += bytes;
+         }
++#endif
+         const cudaError_t err = store ? (hp = store->host(c.dev, bytes), cudaSuccess) : cudaHostAlloc(&hp, bytes, cudaHostAllocMapped);
++#ifndef _WIN32
+         if (node >= 0 && node < 64) syscall(SYS_set_mempolicy, 0 /* MPOL_DEFAULT */, nullptr, 0);
++#endif
+         if (err != cudaSuccess)
+             throw std::runtime_error("place: " + std::to_string(bytes >> 20) + " MiB of page-locked host memory for experts: " +
+                                      cudaGetErrorString(err));
+@@ -1126,11 +1130,11 @@ struct MtpFiles {
+     uint32_t etype = T_Q4_0;
+     Tensor gate, up, down;
+     explicit MtpFiles(const std::string& dir) {
+-        const int fd = ::open((dir + "/dense.bin").c_str(), O_RDONLY);
++        const int fd = open_read((dir + "/dense.bin").c_str());
+         if (fd < 0) throw std::runtime_error("mtp: cannot open " + dir + "/dense.bin");
+         size = (size_t) lseek(fd, 0, SEEK_END);
+         base = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+-        ::close(fd);
++        close_file(fd);
+         if (base == MAP_FAILED) throw std::runtime_error("mtp: cannot map dense.bin");
+         std::ifstream idx(dir + "/dense.txt");
+         if (!idx) throw std::runtime_error("mtp: cannot open " + dir + "/dense.txt");
+@@ -1435,8 +1439,8 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file)
+     {
+         std::FILE* f = std::fopen(vocab_file.c_str(), "rb");
+         if (!f) throw std::runtime_error("mtp: cannot open " + vocab_file);
+-        struct stat stb{};
+-        if (fstat(fileno(f), &stb) != 0 || stb.st_size % 4 != 0) {
++        FileStat stb{};
++        if (file_stat(file_no(f), &stb) != 0 || stb.st_size % 4 != 0) {
+             std::fclose(f);
+             throw std::runtime_error("mtp: " + vocab_file + " is not whole int32 token ids (" + std::to_string((long long) stb.st_size) + " bytes)");
+         }
+@@ -1483,8 +1487,8 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file)
+         const std::string vf = vocab_file.empty() ? dir + "/draft_vocab.bin" : vocab_file;
+         std::FILE* f = std::fopen(vf.c_str(), "rb");
+         if (!f) throw std::runtime_error("mtp: cannot open " + vf);
+-        struct stat stb{};
+-        if (fstat(fileno(f), &stb) != 0 || stb.st_size % 4 != 0) {
++        FileStat stb{};
++        if (file_stat(file_no(f), &stb) != 0 || stb.st_size % 4 != 0) {
+             std::fclose(f);
+             throw std::runtime_error("mtp: " + vf + " is not whole int32 token ids (" + std::to_string((long long) stb.st_size) + " bytes)");
+         }
+@@ -1950,7 +1954,9 @@ void model_loaded(Model& m) {
+         if (e0 > a0 && madvise((void*) a0, e0 - a0, MADV_DONTNEED) == 0) freed += e0 - a0;
+         const_cast<Tensor&>(t).data = nullptr;   // a reader past this point stops at once, it does not read zeros
+     }
++#ifndef _WIN32
+     malloc_trim(0);
++#endif
+     // FNX_PLE_RAM=0 (64 GB of RAM; the M40 port's): the PLE table (26.8 GiB) stays in the file, read through the page cache as Strata's
+     // own engine does: random access (no read-around of 128 KiB a fault), and its file's cached pages are kept
+     const bool ple_ram = env_int("FNX_PLE_RAM", 1) != 0;
+@@ -1974,10 +1980,10 @@ void model_loaded(Model& m) {
+             continue;
+         }
+         madvise((void*) m.g.shard_base(s), m.g.shard_size(s), MADV_DONTNEED);
+-        const int fd = ::open(m.g.shard_path(s).c_str(), O_RDONLY);
++        const int fd = open_read(m.g.shard_path(s).c_str());
+         if (fd >= 0) {
+             posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+-            ::close(fd);
++            close_file(fd);
+         }
+     }
+     if (!ple_ram)
+@@ -1989,18 +1995,20 @@ void model_loaded(Model& m) {
+         const std::string path = m.g.shard_path(ple_shard);
+         const uint64_t off = (uint64_t) ((uintptr_t) m.ple_table->data - (uintptr_t) m.g.shard_base(ple_shard)), len = m.ple_table->nbytes;
+         std::thread([path, off, len] {
++#ifndef _WIN32
+             syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS: this thread */, 0, 3 << 13 /* IOPRIO_CLASS_IDLE */);
+-            const int fd = ::open(path.c_str(), O_RDONLY);
++#endif
++            const int fd = open_read(path.c_str());
+             if (fd < 0) return;
+             std::vector<char> buf((size_t) 16 << 20);
+             const auto t0 = std::chrono::steady_clock::now();
+             uint64_t done = 0;
+             while (done < len) {
+-                const ssize_t r = ::pread(fd, buf.data(), (size_t) std::min<uint64_t>(buf.size(), len - done), (off_t) (off + done));
++                const auto r = read_at(fd, buf.data(), (size_t) std::min<uint64_t>(buf.size(), len - done), (int64_t) (off + done));
+                 if (r <= 0) break;
+                 done += (uint64_t) r;
+             }
+-            ::close(fd);
++            close_file(fd);
+             std::fprintf(stderr, "fnx: FNX_PLE_WARM: %.1f GB of %s read in %.0f s\n", done / 1e9, path.c_str(),
+                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+         }).detach();
+@@ -2017,7 +2025,7 @@ void model_loaded(Model& m) {
+     for (const Tensor* t : {m.tok_embd, ple_ram ? m.ple_table : nullptr}) {
+         if (!t || !t->data) continue;
+         for (int i = 0; i < 4; ++i)
+-            th.emplace_back([t, i] {
++            th.emplace_back([t, i, PG] {
+                 unsigned char sink = 0;
+                 const size_t part = t->nbytes / 4 + 1, lo = (size_t) i * part, hi = std::min(t->nbytes, lo + part);
+                 for (size_t k = lo; k < hi; k += PG) sink += *(const volatile unsigned char*) (t->data + k);
+diff --git a/engine/src/numa_ring.hpp b/engine/src/numa_ring.hpp
+index eb4b3be..2a90f4e 100644
+--- a/engine/src/numa_ring.hpp
++++ b/engine/src/numa_ring.hpp
+@@ -8,6 +8,16 @@
+ // UD-Q4_K_XL (29-30 Nov: a read that rose with it rose as much without it, from the page cache), so it stays off
+ #pragma once
+ 
++#ifdef _WIN32
++namespace fnx {
++inline int ring_numa_mode() { return 0; }
++inline int dev_numa_node(int) { return -1; }
++inline int& ring_numa_node() { thread_local int n = -1; return n; }
++inline void ring_numa_for(int, int) {}
++struct RingNumaScope {};
++inline int page_numa_node(const void*) { return -1; }
++}
++#else
+ #include <sched.h>
+ #include <sys/syscall.h>
+ #include <unistd.h>
+@@ -108,3 +118,4 @@ inline int page_numa_node(const void* p) {
+ }
+ 
+ }  // namespace fnx
++#endif
+diff --git a/engine/src/p100_dma.cuh b/engine/src/p100_dma.cuh
+index d9c9414..e9daf6b 100644
+--- a/engine/src/p100_dma.cuh
++++ b/engine/src/p100_dma.cuh
+@@ -4,7 +4,9 @@
+ // word before the copied experts' rows. mikro/over_dma_test.cu measured it on one layer: 36-52 us less with 1-4 experts missing, the same bits.
+ #pragma once
+ #include <cuda.h>
++#ifndef _WIN32
+ #include <sched.h>
++#endif
+ 
+ #include <cctype>
+ #include <cstring>
+@@ -150,6 +152,9 @@ __global__ void __launch_bounds__(32) k_dma_wait_gu(DmaDev* d, int second) {
+ }
+ 
+ void dma_pin(int dev) {   // the card's own CPU (its NUMA node), as the engine's card threads
++#ifdef _WIN32
++    (void) dev;
++#else
+     char id[64] = {};
+     if (cudaDeviceGetPCIBusId(id, sizeof id, dev) != cudaSuccess) {
+         cudaGetLastError();
+@@ -172,6 +177,7 @@ void dma_pin(int dev) {   // the card's own CPU (its NUMA node), as the engine's
+         i = j + 1;
+     }
+     sched_setaffinity(0, sizeof set, &set);
++#endif
+ }
+ 
+ // FNX_PF_REFILL=1, between the lists: once the last batch has landed its counts go to the engine (Engine::pf_refill_tick) and the next few
+diff --git a/engine/src/prefill.cu b/engine/src/prefill.cu
+index 9cf093c..5b71da2 100644
+--- a/engine/src/prefill.cu
++++ b/engine/src/prefill.cu
+@@ -22,7 +22,7 @@
+ #include <cuda.h>
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+-#include <cuda_profiler_api.h>
++#include "profiler_compat.hpp"
+ 
+ #include <algorithm>
+ #include <chrono>
+diff --git a/engine/src/profiler_compat.hpp b/engine/src/profiler_compat.hpp
+new file mode 100644
+index 0000000..cbea2db
+--- /dev/null
++++ b/engine/src/profiler_compat.hpp
+@@ -0,0 +1,9 @@
++#pragma once
++#ifdef _WIN32
++#include <cuda_runtime.h>
++// CUDA 12.9 for Windows lacks this optional runtime profiler API.
++inline cudaError_t cudaProfilerStart() { return cudaErrorNotSupported; }
++inline cudaError_t cudaProfilerStop() { return cudaErrorNotSupported; }
++#else
++#include <cuda_profiler_api.h>
++#endif
+\ No newline at end of file
+diff --git a/engine/tools/sfnx.cpp b/engine/tools/sfnx.cpp
+index 1cd8b75..671c6c6 100644
+--- a/engine/tools/sfnx.cpp
++++ b/engine/tools/sfnx.cpp
+@@ -18,7 +18,9 @@
+ // cancel, then BADM <slot> 0), and so does a STOP for the request decoding in a slot; BYIELD <slot> ends its prompt
+ // read at the next chunk (YIELDED <slot> <read>). STOP, BSTOP and BYIELD act on the requests whose lines came before
+ // them (sfnx_input.hpp).
++#ifndef _WIN32
+ #include <sys/resource.h>
++#endif
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
+@@ -31,6 +33,14 @@
+ #include <deque>
+ #include <functional>
+ #include <iostream>
++
++static void set_env(const char* name, const char* value, int) {
++#ifdef _WIN32
++    if (_putenv_s(name, value) != 0) throw std::runtime_error("cannot set engine environment");
++#else
++    ::setenv(name, value, 1);
++#endif
++}
+ #include <memory>
+ #include <mutex>
+ #include <optional>
+@@ -96,19 +106,19 @@ Args parse_args(int argc, char** argv) {
+             const std::string s = val();
+             if (const char* e = std::getenv("FNX_ROPE_SCALE"); e && s != e)
+                 throw std::runtime_error("--rope-scale " + s + " and FNX_ROPE_SCALE=" + e + " disagree");
+-            ::setenv("FNX_ROPE_SCALE", s.c_str(), 1);
++            set_env("FNX_ROPE_SCALE", s.c_str(), 1);
+         }
+         else if (k == "--vision") a.vision = true;
+         else if (k == "--vram-elastic") {   // Strata's server adds it for "vram_elastic": true; the engine reads FNX_VRAM_ELASTIC
+             if (const char* e = std::getenv("FNX_VRAM_ELASTIC"); e && std::strcmp(e, "1"))
+                 throw std::runtime_error(std::string("--vram-elastic and FNX_VRAM_ELASTIC=") + e + " disagree");
+-            ::setenv("FNX_VRAM_ELASTIC", "1", 1);
++            set_env("FNX_VRAM_ELASTIC", "1", 1);
+         }
+         else if (k == "--vram-segment-mib") {   // Strata's server adds it for "vram_segment_mib": the chunk size (FNX_VRAM_CHUNK_MIB)
+             const std::string v = val();
+             if (const char* e = std::getenv("FNX_VRAM_CHUNK_MIB"); e && v != e)
+                 throw std::runtime_error("--vram-segment-mib " + v + " and FNX_VRAM_CHUNK_MIB=" + e + " disagree");
+-            ::setenv("FNX_VRAM_CHUNK_MIB", v.c_str(), 1);
++            set_env("FNX_VRAM_CHUNK_MIB", v.c_str(), 1);
+         }
+         else throw std::runtime_error("unknown argument " + k);
+     }
+@@ -896,13 +906,17 @@ struct Server {
+                      st.decode_ms / std::max(1, st.rounds));
+         {
+             const double r = std::max(1, st.rounds);
++            long major_faults = -1;  // not available from Windows process counters
++#ifndef _WIN32
+             struct rusage ru {};
+             getrusage(RUSAGE_SELF, &ru);
+             static long flt0 = 0;
++            major_faults = ru.ru_majflt - flt0;
++            flt0 = ru.ru_majflt;
++#endif
+             std::fprintf(stderr, "sfnx: a round: verify %.1f ms (gpu %.1f, embed %.1f, launch %.1f), draft %.1f ms (gpu %.1f, %.2f calls), commit %.1f ms, the rest %.1f ms; major faults %.1f\n",
+                          st.verify_ms / r, st.verify_gpu_ms / r, st.embed_ms / r, st.launch_ms / r, st.draft_ms / r, st.draft_gpu_ms / r, st.draft_calls / r, st.commit_ms / r,
+-                         (st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms) / r, (double) (ru.ru_majflt - flt0) / r);
+-            flt0 = ru.ru_majflt;
++                         (st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms) / r, major_faults < 0 ? -1.0 : (double) major_faults / r);
+         }
+         // FNX_PREFETCH_PROBE: how well the next layer's router guesses its picks from this layer's rows, the run so far
+         if (const std::vector<unsigned long long> pc = e.probe_counts(); !pc.empty() && pc[3] > 0 && pc[0] > 0)

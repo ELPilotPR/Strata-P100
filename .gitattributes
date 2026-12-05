@@ -5,6 +5,8 @@ terminal/bench/prompts/** -text
 *.sh text eol=lf
 *.bat text eol=crlf
 *.cmd text eol=crlf
+pascal/scream-windows.patch text eol=lf
+pascal/licenses/** -text
 *.ps1 text eol=crlf
 terminal/bin/strata text eol=lf
 
